@@ -1,0 +1,22 @@
+{
+  "project-ep-2rank.log": {
+    "passed_records": 10,
+    "max_abs": 0.010657787322998047,
+    "peak_allocated_mib": 0
+  },
+  "project-ep-8rank-initial.log": {
+    "passed_records": 40,
+    "max_abs": 0.014669656753540039,
+    "peak_allocated_mib": 0
+  },
+  "project-ep-8rank.log": {
+    "passed_records": 40,
+    "max_abs": 0.014669656753540039,
+    "peak_allocated_mib": 0
+  },
+  "source-shapes-8rank.log": {
+    "passed_records": 32,
+    "max_abs": 0.01552128791809082,
+    "peak_allocated_mib": 147.98779296875
+  }
+}

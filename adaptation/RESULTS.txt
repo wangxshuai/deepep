@@ -1,0 +1,72 @@
+DeepEP 官方源码与 HCU dispatch/combine 接口适配结果
+2026-11-30
+
+结果分两部分，不能混为一谈。
+1. 已克隆官方DeepEP，固定commit 091d508330867de3e77c00c2c1afda14bb6e1219（V2.6），DeepJIT子模块18fe520b0473fc45d32d2f0e86923da707de19ab。
+服务器不能直接访问GitHub，本地克隆后通过git bundle传输，保留完整git信息和官方origin URL。
+2. 官方原生CUDA/PTX后端编译尚未成功。新增的deepep_dtk是独立HCU接口适配实验，使用Triton+RCCL，不是官方PTX kernel已经移植成功。
+它已通过项目dispatch/combine协议测试，但未替换当前项目默认后端，也未安装/覆盖镜像中的DeepEP。
+
+目录
+服务器容器：/root/wangxian/DeepEP-source-adapt-20261130
+本地：D:/大模型训练部署应用/deepseek41及oneperformance/code/DeepEP-source-adapt-20261130
+官方源码位于该目录根，实验实现位于deepep_dtk，验证及日志位于adaptation。
+
+官方原生构建尝试
+使用现有DTK环境、GCC 11.4，运行setup.py build_ext，指定独立build-lib/build-temp；未执行全局pip安装。
+已完成PyTorch HIPify尝试，实际编译失败：
+- DeepJIT utils/exception.hpp包含<format>，当前libstdc++11没有该头文件。
+- csrc/kernels/comm/context_hip.cpp包含nccl_device/core.h，当前DTK NCCL/RCCL头文件没有该API。
+官方V2.6要求CUDA13.1+、NCCL2.32.3+、支持std::format的C++20工具链及Hopper或更新NVIDIA架构。
+当前环境实际使用DTK/HIP兼容栈和NCCL/RCCL2.30.4；编译器选项或补一个空头文件不能解决device API及ABI差异。
+另外源码有CUDA/PTX warp/barrier/通信原语与DeepJIT CUDA后端，未进行完整逐项HIP移植。
+原生构建错误日志：adaptation/logs/build-original.log；复现脚本adaptation/build-original.sh。
+
+本次接口适配实现
+新增deepep_dtk/ep.py，入口from deepep_dtk import EPBuffer。无需导入未编译成功的deep_ep._C。
+- dispatch：BF16激活及global topk索引/FP32权重先放入固定最大token容量的GPU通信缓冲，再通过RCCL all_to_all_single发送。
+- Triton _count统计本rank本地专家接收数；仅小型expert-count向量读回CPU，用于决定输出分配大小。
+- Triton _prefix在GPU计算按expert_alignment补齐的起点和实际结束位置。
+- Triton _expand直接生成按本地专家分组的BF16激活、对应权重以及route到展开行的映射；不经CPU处理激活或专家结果。
+- Handle提供psum_num_recv_tokens_per_expert，满足项目Grouped GEMM的边界协议。
+- combine：Triton _collapse用FP32累加同token的专家结果；RCCL反向all_to_all_single发送；Triton _reduce按rank累加并添加bias，最后转换为输入dtype。
+- 支持本项目使用的do_expand=True、expert_alignment=128、defer_epilogue结果协议、expert接收统计、event等待及显式destroy。
+- payload不使用Gloo，也不使用all_gather_object；测试直接禁止object exchange。
+- 输入仅支持本项目当前的BF16激活、int64 topk索引和FP32 routing权重；不支持cached dispatch、FP8激活通信、跨节点RDMA或CUDA Graph。
+专家FP8权重计算没有修改。本实验没有引入新的DeepGEMM或重编译其他库。
+
+重要限制
+这是源码仓库内新增的HCU后端，并非原生DeepEP算法/性能的等价移植。
+当前每个peer按最大token容量发送padding缓冲，并向所有peer复制输入，存在多余通信；不能期待它优于现有镜像的GPU-native DeepEP Buffer。
+专家计算输出按实际接收count分配，只保留项目要求的alignment padding；不是每个专家固定最大计算容量。
+仍有一处小型count元数据的CPU同步，用于分配输出；仅这一处在严格同步检查中明确放行。
+FP32求和顺序可能与镜像旧版不同，测试是容差正确性，不是整模型逐位等价证明。
+未测试完整模型推理、最终logits、PPL或性能时间线，未将该后端接入生产默认路径。
+
+验证
+A. 项目原有deployment/dtk-fp8/tests/test_gpu_ep_adapter.py，进程内替换EPBuffer后运行，不修改项目文件：
+2rank ×5场景=10项通过；8rank ×5场景=40项通过。
+覆盖普通分发、仅本rank专家、-1 token、全空路由、只有rank0接收，hidden5120、TopK6、EP8物理专家384、alignment128。
+8rank最终版本在dispatch/combine内部开启同步报错检查；除明确的expert count读回外没有被检测到的同步操作。
+最大绝对误差：2rank0.0106577873，8rank0.0146696568，均通过rtol0.025/atol0.025，误差包含BF16专家模拟计算的舍入。
+B. adaptation/test_shapes.py，8rank ×4场景=32项通过。
+覆盖真正0输入行、1~3行、10~12行和256行，最大通信容量256，验证输出、专家计数及无效rank一致参与collective。
+最大绝对误差0.0155212879；PyTorch峰值allocated约147.99 MiB/卡，不包含所有RCCL/驱动分配，更不是模型显存指标。
+测试卡：3,4（2卡）；3,4,6,7,9,10,11,12（8卡）。仅小型通信缓冲，没有加载大模型；没有主动停止其他任务。
+日志位于adaptation/logs/，32项shape结果和40项项目结果均完整保存。
+
+运行
+进入容器后：
+cd /root/wangxian/DeepEP-source-adapt-20261130
+bash adaptation/test-project-2rank.sh
+bash adaptation/test-project-8rank.sh
+bash adaptation/test-shapes-8rank.sh
+脚本已包含source activate_direct_fp8、DTK Triton编译器、RCCL P2P和项目路径设置；卡号固定，手动运行前按空闲情况修改。
+示例导入：将此仓库加入PYTHONPATH后，from deepep_dtk import EPBuffer。
+项目当前默认仍是原来的dtk_gpu_ep.EPBuffer；测试通过进程内替换该符号运行，没有改写主仓库文件。
+
+后续原生移植路线
+若目标是获得DeepEP原生通信核性能，应优先拿到镜像现有HCU DeepEP对应版本的可构建源码，锁定驱动/DTK/RCCL兼容版本。
+若坚持最新V2.6，则需解决C++20标准库、NCCL device API、DeepJIT HIP编译/驱动以及PTX同步/远程访存原语，不应仅重命名CUDA接口。
+本实验后端可用于接口语义与端到端接线的参考验证；正式切换前还需要完整模型数值对照及性能测试。
+未向任何GitHub仓库推送代码或提交PR。
