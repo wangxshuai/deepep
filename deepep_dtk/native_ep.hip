@@ -75,6 +75,59 @@ __global__ void publish(View v, unsigned epoch) {
     }
 }
 
+__device__ __forceinline__ void copy_bf16_payload(BF* destination, const BF* source, int width) {
+    constexpr size_t transfer_bytes = 16;
+    constexpr int elements_per_transfer = transfer_bytes / sizeof(BF);
+    uintptr_t addresses = reinterpret_cast<uintptr_t>(destination) | reinterpret_cast<uintptr_t>(source);
+    int copied = 0;
+    if ((addresses & (transfer_bytes - 1)) == 0) {
+        int transfers = width / elements_per_transfer;
+        for (int i = threadIdx.x; i < transfers; i += blockDim.x) {
+            int offset = i * elements_per_transfer;
+            void* dst = __builtin_assume_aligned(destination + offset, transfer_bytes);
+            const void* src = __builtin_assume_aligned(source + offset, transfer_bytes);
+            __builtin_memcpy(dst, src, transfer_bytes);
+        }
+        copied = transfers * elements_per_transfer;
+    }
+    for (int i = copied + threadIdx.x; i < width; i += blockDim.x)
+        destination[i] = source[i];
+}
+
+// With at most one local row each destination can reserve slot zero.
+// This combines the reuse wait, count initialization, and optional send.
+__global__ void send_single(View v, unsigned epoch, int rows, const BF* x, const int64_t* idx,
+                            const float* weights, int experts) {
+    int dst = blockIdx.x;
+    int row = 0;
+    if (epoch > 1) wait_peer(v, threadIdx.x, 2, epoch - 1);
+    __syncthreads();
+
+    bool needed = false;
+    if (rows != 0) {
+        for (int j = 0; j < v.k; ++j) {
+            int64_t expert = idx[j];
+            if (expert < -1 || expert >= experts * v.world) __builtin_trap();
+            needed |= expert >= 0 && expert / experts == dst;
+        }
+    }
+    if (threadIdx.x == 0) v.peer[v.rank].header->outgoing[dst] = needed;
+    if (!needed) return;
+    if (threadIdx.x == 0) {
+        v.peer[v.rank].send_slots[size_t(row) * v.world + dst] = 0;
+    }
+    Buffer target = v.peer[dst];
+    size_t slot = size_t(v.rank) * v.cap;
+    int j = threadIdx.x;
+    if (j < v.k) {
+        int64_t expert = idx[j];
+        bool selected = expert >= 0 && expert / experts == dst;
+        target.routes[slot * v.k + j] = {selected ? int(expert % experts) : -1,
+                                        selected ? weights[j] : 0.f};
+    }
+    copy_bf16_payload(target.tokens + slot * v.hidden, x, v.hidden);
+}
+
 // Assign one packed slot per token and destination. Its inverse lives on the
 // source device so combine can locate each contribution without sending indices.
 template <bool by_rank>
@@ -115,8 +168,7 @@ __global__ void send(View v, const BF* x, const int64_t* idx, const float* weigh
         target.routes[slot * v.k + j] = {selected ? int(expert % experts) : -1,
                                         selected ? weights[first + j] : 0.f};
     }
-    for (int c = threadIdx.x; c < v.hidden; c += blockDim.x)
-        target.tokens[slot * v.hidden + c] = x[size_t(row) * v.hidden + c];
+    copy_bf16_payload(target.tokens + slot * v.hidden, x + size_t(row) * v.hidden, v.hidden);
 }
 
 __global__ void make_layout(View v, int* ordinal, int* counts, int* ends, int* sizes,
@@ -159,8 +211,7 @@ __global__ void expand(View v, const int* ordinal, const int* counts, const int*
     if (info.expert < 0) return;
     int dst = ends[info.expert] - counts[info.expert] + ordinal[i];
     if (threadIdx.x == 0) w[dst] = info.weight;
-    for (int c = threadIdx.x; c < v.hidden; c += blockDim.x)
-        y[size_t(dst) * v.hidden + c] = local.tokens[size_t(i / v.k) * v.hidden + c];
+    copy_bf16_payload(y + size_t(dst) * v.hidden, local.tokens + size_t(i / v.k) * v.hidden, v.hidden);
 }
 __global__ void collapse(View v, const BF* x, const int* ordinal, const int* counts, const int* ends) {
     int src = blockIdx.y, row = blockIdx.x;
@@ -270,11 +321,15 @@ extern "C" int ep_layout(State* s, hipStream_t stream, unsigned epoch, int m, in
                          const BF* x, const int64_t* idx, const float* w,
                          int* ordinal, int* counts, int* ends, int* sizes) {
     View v = view(*s);
-    prepare_send<<<1, 32, 0, stream>>>(v, epoch);
-    if (m && s->world <= s->k)
-        send<true><<<dim3(m, s->world), 128, 0, stream>>>(v, x, idx, w, experts);
-    else if (m)
-        send<false><<<dim3(m, s->k), 128, 0, stream>>>(v, x, idx, w, experts);
+    if (m <= 1) {
+        send_single<<<s->world, 128, 0, stream>>>(v, epoch, m, x, idx, w, experts);
+    } else {
+        prepare_send<<<1, 32, 0, stream>>>(v, epoch);
+        if (s->world <= s->k)
+            send<true><<<dim3(m, s->world), 128, 0, stream>>>(v, x, idx, w, experts);
+        else
+            send<false><<<dim3(m, s->k), 128, 0, stream>>>(v, x, idx, w, experts);
+    }
     publish<0><<<1, 32, 0, stream>>>(v, epoch);
     make_layout<<<1, 256, 0, stream>>>(v, ordinal, counts, ends, sizes, experts, align);
     return int(hipGetLastError());
