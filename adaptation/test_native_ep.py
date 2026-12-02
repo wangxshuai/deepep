@@ -135,6 +135,10 @@ def check_case(buffer, case, rows, rank, world, args):
     for first in range(0, len(scaled), 256):
         values = scaled[first : first + 256]
         values.copy_(values.float() * route_weights[first : first + 256, None])
+    if rows >= 1024:
+        # CPU reference checks can delay the rank receiving a skewed batch.
+        # Align ranks before combine to keep that latency outside GPU peer waits.
+        dist.barrier()
     combined, combined_weights = combine(buffer, scaled, bias, handle)
     assert combined_weights is None
     cpu_x, cpu_indices, cpu_weights, cpu_bias = inputs[rank]
