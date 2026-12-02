@@ -4,13 +4,21 @@
 #include <new>
 using BF = hip_bfloat16;
 constexpr int max_ranks = 8;
+constexpr int max_topk = 16;
 
 struct Header {
     unsigned arrivals[3][max_ranks];
     int lengths[max_ranks];
+    int outgoing[max_ranks];
 };
 struct Route { int expert; float weight; };
-struct Buffer { Header* header; Route* routes; BF* tokens; float* partial; };
+struct Buffer {
+    Header* header;
+    Route* routes;
+    BF* tokens;
+    float* partial;
+    int* send_slots;
+};
 struct State {
     Buffer peer[max_ranks]{};
     int rank, world, cap, hidden, k;
@@ -29,66 +37,114 @@ static Buffer split(void* p, int world, int cap, int hidden, int k) {
     auto* route = reinterpret_cast<Route*>(header + 1);
     size_t rows = size_t(world) * cap;
     auto* input = reinterpret_cast<BF*>(route + rows * k);
-    return {header, route, input, reinterpret_cast<float*>(input + rows * hidden)};
+    auto* partial = reinterpret_cast<float*>(input + rows * hidden);
+    auto* send_slots = reinterpret_cast<int*>(partial + rows * hidden);
+    return {header, route, input, partial, send_slots};
 }
 
-__global__ void wait_peers(View v, int phase, unsigned epoch) {
-    int src = threadIdx.x;
+__device__ void wait_peer(View v, int src, int phase, unsigned epoch) {
     if (src >= v.world || src == v.rank) return;
     auto* flag = &v.peer[v.rank].header->arrivals[phase][src];
     auto start = clock64();
     while (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < epoch)
         if (clock64() - start > 3000000000ULL) __builtin_trap();
 }
-__global__ void publish(View v, int phase, unsigned epoch, int rows) {
+
+__global__ void prepare_send(View v, unsigned epoch) {
+    int peer = threadIdx.x;
+    if (peer < v.world) v.peer[v.rank].header->outgoing[peer] = 0;
+    // Keep peer reads from the previous combine ahead of the next writes.
+    if (epoch > 1) wait_peer(v, peer, 2, epoch - 1);
+}
+
+template <int phase>
+__global__ void publish(View v, unsigned epoch) {
     int dst = threadIdx.x;
-    if (dst >= v.world) return;
-    auto* h = v.peer[dst].header;
-    if (phase == 0) h->lengths[v.rank] = rows;
-    if (dst != v.rank)
-        __hip_atomic_store(&h->arrivals[phase][v.rank], epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    if (dst < v.world) {
+        auto* target = v.peer[dst].header;
+        if constexpr (phase == 0)
+            target->lengths[v.rank] = v.peer[v.rank].header->outgoing[dst];
+        if (dst != v.rank)
+            __hip_atomic_store(&target->arrivals[phase][v.rank], epoch,
+                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    if constexpr (phase != 2) {
+        // Publish to all peers before polling any of them.
+        __syncthreads();
+        wait_peer(v, dst, phase, epoch);
+    }
 }
 
-// One payload per source token per destination rank, with one metadata entry per expert route.
+// Assign one packed slot per token and destination. Its inverse lives on the
+// source device so combine can locate each contribution without sending indices.
+template <bool by_rank>
 __global__ void send(View v, const BF* x, const int64_t* idx, const float* weights, int experts) {
-    int row = blockIdx.x, dst = blockIdx.y, slot = v.rank * v.cap + row;
-    Buffer target = v.peer[dst];
-    bool needed = false;
-    for (int j = 0; j < v.k; ++j) {
-        int64_t e = idx[row * v.k + j];
-        if (e < -1 || e >= experts * v.world) __builtin_trap();
-        bool selected = e >= 0 && e / experts == dst;
-        needed |= selected;
-        if (threadIdx.x == 0)
-            target.routes[slot * v.k + j] = {selected ? int(e % experts) : -1,
-                                            selected ? weights[row * v.k + j] : 0.f};
+    int row = blockIdx.x;
+    size_t first = size_t(row) * v.k;
+    int dst = blockIdx.y;
+    if constexpr (by_rank) {
+        bool needed = false;
+        for (int j = 0; j < v.k; ++j) {
+            int64_t expert = idx[first + j];
+            if (expert < -1 || expert >= experts * v.world) __builtin_trap();
+            needed |= expert >= 0 && expert / experts == dst;
+        }
+        if (!needed) return;
+    } else {
+        int route = blockIdx.y;
+        int64_t expert = idx[first + route];
+        if (expert < -1 || expert >= experts * v.world) __builtin_trap();
+        if (expert < 0) return;
+        dst = expert / experts;
+        for (int j = 0; j < route; ++j)
+            if (idx[first + j] >= 0 && idx[first + j] / experts == dst) return;
     }
-    if (needed)
-        for (int c = threadIdx.x; c < v.hidden; c += blockDim.x)
-            target.tokens[size_t(slot) * v.hidden + c] = x[size_t(row) * v.hidden + c];
+
+    __shared__ int packed;
+    if (threadIdx.x == 0) {
+        packed = atomicAdd(&v.peer[v.rank].header->outgoing[dst], 1);
+        v.peer[v.rank].send_slots[size_t(row) * v.world + dst] = packed;
+    }
+    __syncthreads();
+    Buffer target = v.peer[dst];
+    size_t slot = size_t(v.rank) * v.cap + packed;
+    int j = threadIdx.x;
+    if (j < v.k) {
+        int64_t expert = idx[first + j];
+        bool selected = expert >= 0 && expert / experts == dst;
+        target.routes[slot * v.k + j] = {selected ? int(expert % experts) : -1,
+                                        selected ? weights[first + j] : 0.f};
+    }
+    for (int c = threadIdx.x; c < v.hidden; c += blockDim.x)
+        target.tokens[slot * v.hidden + c] = x[size_t(row) * v.hidden + c];
 }
 
-// Generate a stable ordinal inside each expert using the source rank/token/route order.
-__global__ void count_routes(View v, int* ordinal, int* counts, int experts) {
-    int expert = threadIdx.x;
-    if (expert >= experts) return;
+__global__ void make_layout(View v, int* ordinal, int* counts, int* ends, int* sizes,
+                            int experts, int align) {
+    __shared__ int expert_counts[256];
+    int lane = threadIdx.x;
     Buffer local = v.peer[v.rank];
-    int count = 0;
+    if (lane < experts) expert_counts[lane] = 0;
+    __syncthreads();
+
     for (int src = 0; src < v.world; ++src) {
-        int begin = src * v.cap * v.k, length = local.header->lengths[src] * v.k;
-        for (int i = begin; i < begin + length; ++i)
-            if (local.routes[i].expert == expert) ordinal[i] = count++;
+        int begin = src * v.cap * v.k;
+        int length = local.header->lengths[src] * v.k;
+        for (int route = lane; route < length; route += blockDim.x) {
+            int expert = local.routes[begin + route].expert;
+            if (expert >= 0) ordinal[begin + route] = atomicAdd(&expert_counts[expert], 1);
+        }
     }
-    counts[expert] = count;
-}
-__global__ void boundaries(View v, const int* counts, int* ends, int* sizes, int experts, int align) {
+    __syncthreads();
+    if (lane < experts) counts[lane] = expert_counts[lane];
+    if (lane != 0) return;
     int start = 0, max_rows = 0;
     for (int e = 0; e < experts; ++e) {
-        ends[e] = start + counts[e];
-        start += ((counts[e] + align - 1) / align) * align;
+        ends[e] = start + expert_counts[e];
+        start += ((expert_counts[e] + align - 1) / align) * align;
     }
     for (int src = 0; src < v.world; ++src) {
-        int rows = v.peer[v.rank].header->lengths[src];
+        int rows = local.header->lengths[src];
         max_rows = rows > max_rows ? rows : max_rows;
     }
     sizes[0] = start;
@@ -110,30 +166,53 @@ __global__ void collapse(View v, const BF* x, const int* ordinal, const int* cou
     int src = blockIdx.y, row = blockIdx.x;
     Buffer local = v.peer[v.rank];
     if (row >= local.header->lengths[src]) return;
-    int slot = src * v.cap + row, expanded[16], n = 0;
-    for (int j = 0; j < v.k; ++j) {
-        int i = slot * v.k + j, e = local.routes[i].expert;
-        if (e >= 0) expanded[n++] = ends[e] - counts[e] + ordinal[i];
+    size_t slot = size_t(src) * v.cap + row;
+    __shared__ size_t offsets[max_topk];
+    __shared__ int count;
+    if (threadIdx.x == 0) {
+        count = 0;
+        for (int j = 0; j < v.k; ++j) {
+            size_t i = slot * v.k + j;
+            int expert = local.routes[i].expert;
+            if (expert >= 0) {
+                int expanded = ends[expert] - counts[expert] + ordinal[i];
+                offsets[count++] = size_t(expanded) * v.hidden;
+            }
+        }
     }
-    if (!n) return;
+    __syncthreads();
+    if (!count) return;
     for (int c = threadIdx.x; c < v.hidden; c += blockDim.x) {
         float sum = 0;
-        for (int j = 0; j < n; ++j) sum += float(x[size_t(expanded[j]) * v.hidden + c]);
-        local.partial[size_t(slot) * v.hidden + c] = sum;
+        for (int j = 0; j < count; ++j) sum += float(x[offsets[j] + c]);
+        local.partial[slot * v.hidden + c] = sum;
     }
 }
 __global__ void gather(View v, const int64_t* idx, const BF* bias0, const BF* bias1, BF* y, int experts) {
     int row = blockIdx.x;
-    unsigned mask = 0;
-    for (int j = 0; j < v.k; ++j) {
-        int64_t expert = idx[row * v.k + j];
-        if (expert >= 0) mask |= 1u << (expert / experts);
+    __shared__ size_t offsets[max_ranks];
+    __shared__ unsigned selected;
+    if (threadIdx.x == 0) {
+        unsigned mask = 0;
+        for (int j = 0; j < v.k; ++j) {
+            int64_t expert = idx[size_t(row) * v.k + j];
+            if (expert >= 0) mask |= 1u << (expert / experts);
+        }
+        selected = mask;
+        while (mask) {
+            int peer = __ffs(mask) - 1;
+            int packed = v.peer[v.rank].send_slots[size_t(row) * v.world + peer];
+            offsets[peer] = (size_t(v.rank) * v.cap + packed) * v.hidden;
+            mask &= mask - 1;
+        }
     }
+    __syncthreads();
     for (int c = threadIdx.x; c < v.hidden; c += blockDim.x) {
         float sum = 0;
-        for (int peer = 0; peer < v.world; ++peer)
-            if (mask & (1u << peer))
-                sum += v.peer[peer].partial[size_t(v.rank * v.cap + row) * v.hidden + c];
+        for (unsigned mask = selected; mask; mask &= mask - 1) {
+            int peer = __ffs(mask) - 1;
+            sum += v.peer[peer].partial[offsets[peer] + c];
+        }
         size_t pos = size_t(row) * v.hidden + c;
         if (bias0) sum += float(bias0[pos]);
         if (bias1) sum += float(bias1[pos]);
@@ -145,7 +224,7 @@ __global__ void gather(View v, const int64_t* idx, const BF* bias0, const BF* bi
 extern "C" int ep_ipc_size() { return sizeof(hipIpcMemHandle_t); }
 extern "C" int ep_create(State** out, hipIpcMemHandle_t* ipc, int rank, int world, int cap, int hidden, int k) {
     if (world < 2 || world > max_ranks || rank < 0 || rank >= world || cap <= 0 ||
-        hidden <= 0 || hidden % 2 || k <= 0 || k > 16) return int(hipErrorInvalidValue);
+        hidden <= 0 || hidden % 2 || k <= 0 || k > max_topk) return int(hipErrorInvalidValue);
     auto* state = new (std::nothrow) State{};
     if (!state) return int(hipErrorOutOfMemory);
     state->rank = rank;
@@ -154,7 +233,7 @@ extern "C" int ep_create(State** out, hipIpcMemHandle_t* ipc, int rank, int worl
     state->hidden = hidden;
     state->k = k;
     void* local = nullptr;
-    size_t bytes = sizeof(Header) + size_t(world) * cap * (sizeof(Route) * k + 6 * hidden);
+    size_t bytes = sizeof(Header) + size_t(world) * cap * (sizeof(Route) * k + 6 * size_t(hidden) + sizeof(int));
     auto status = hipExtMallocWithFlags(&local, bytes, hipDeviceMallocFinegrained);
     if (status == hipSuccess) status = hipMemset(local, 0, sizeof(Header));
     if (status == hipSuccess) status = hipDeviceSynchronize();
@@ -191,12 +270,13 @@ extern "C" int ep_layout(State* s, hipStream_t stream, unsigned epoch, int m, in
                          const BF* x, const int64_t* idx, const float* w,
                          int* ordinal, int* counts, int* ends, int* sizes) {
     View v = view(*s);
-    if (epoch > 1) wait_peers<<<1, 32, 0, stream>>>(v, 2, epoch - 1);
-    if (m) send<<<dim3(m, s->world), 128, 0, stream>>>(v, x, idx, w, experts);
-    publish<<<1, 32, 0, stream>>>(v, 0, epoch, m);
-    wait_peers<<<1, 32, 0, stream>>>(v, 0, epoch);
-    count_routes<<<1, 256, 0, stream>>>(v, ordinal, counts, experts);
-    boundaries<<<1, 1, 0, stream>>>(v, counts, ends, sizes, experts, align);
+    prepare_send<<<1, 32, 0, stream>>>(v, epoch);
+    if (m && s->world <= s->k)
+        send<true><<<dim3(m, s->world), 128, 0, stream>>>(v, x, idx, w, experts);
+    else if (m)
+        send<false><<<dim3(m, s->k), 128, 0, stream>>>(v, x, idx, w, experts);
+    publish<0><<<1, 32, 0, stream>>>(v, epoch);
+    make_layout<<<1, 256, 0, stream>>>(v, ordinal, counts, ends, sizes, experts, align);
     return int(hipGetLastError());
 }
 extern "C" int ep_expand(State* s, hipStream_t stream, const int* ordinal,
@@ -212,9 +292,8 @@ extern "C" int ep_combine(State* s, hipStream_t stream, unsigned epoch, int m, i
                           const int* ends, const BF* bias0, const BF* bias1, BF* y) {
     View v = view(*s);
     if (max_rows) collapse<<<dim3(max_rows, s->world), 128, 0, stream>>>(v, x, ordinal, counts, ends);
-    publish<<<1, 32, 0, stream>>>(v, 1, epoch, 0);
-    wait_peers<<<1, 32, 0, stream>>>(v, 1, epoch);
+    publish<1><<<1, 32, 0, stream>>>(v, epoch);
     if (m) gather<<<m, 128, 0, stream>>>(v, idx, bias0, bias1, y, experts);
-    publish<<<1, 32, 0, stream>>>(v, 2, epoch, 0);
+    publish<2><<<1, 32, 0, stream>>>(v, epoch);
     return int(hipGetLastError());
 }

@@ -87,7 +87,7 @@ class EPBuffer:
 
     @staticmethod
     def get_buffer_size_hint(group, num_max_tokens_per_rank, hidden, num_topk=0, **kwargs):
-        return 128 + group.size() * num_max_tokens_per_rank * (6 * hidden + 8 * num_topk)
+        return 160 + group.size() * num_max_tokens_per_rank * (6 * hidden + 8 * num_topk + 4)
 
     @staticmethod
     def get_theoretical_num_sms(**kwargs):
