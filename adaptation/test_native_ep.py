@@ -4,7 +4,9 @@ import json
 import math
 import os
 from datetime import timedelta
+from pathlib import Path
 from time import perf_counter_ns
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -18,7 +20,7 @@ ALIGNMENT = 128
 def make_inputs(case, rows, world, hidden):
     inputs = []
     for source in range(world):
-        size = 0 if case == "empty" or case == "uneven" and source == 0 else rows
+        size = 0 if case == "empty" or (case == "uneven" and source == 0) else rows
         if case == "uneven" and source > 0:
             size = max(1, size - source)
         generator = torch.Generator().manual_seed(900 + source)
@@ -27,11 +29,18 @@ def make_inputs(case, rows, world, hidden):
         j = torch.arange(TOPK)[None, :]
         if case == "local":
             dest = torch.full((size, TOPK), source, dtype=torch.int64)
+        elif case == "sparse":
+            dest = (source + j % 2).expand(size, TOPK) % world
         elif case in ("skew", "shifted"):
             dest = torch.full((size, TOPK), 0 if case == "skew" else world - 1, dtype=torch.int64)
         else:
             dest = (source + t + j) % world
         indices = dest * LOCAL_EXPERTS + (t + j * 7 + source) % LOCAL_EXPERTS
+        if case == "random":
+            first = torch.randint(world * LOCAL_EXPERTS, (size, 1), generator=generator)
+            indices = (first + j * 67) % (world * LOCAL_EXPERTS)
+        if case == "one_expert":
+            indices = torch.where(j.expand(size, TOPK) == 0, source * LOCAL_EXPERTS, -1)
         if case == "invalid":
             indices.fill_(-1)
         if case == "uneven":
@@ -81,6 +90,9 @@ def expert_scale(expert):
 def check_case(buffer, case, rows, rank, world, args):
     inputs = make_inputs(case, rows, world, args.hidden)
     x, indices, weights, bias = (tensor.cuda() for tensor in inputs[rank])
+    if case == "offset_view":
+        offset = torch.empty(x.numel() + 1, dtype=x.dtype, device=x.device)[1:].view_as(x)
+        x = offset.copy_(x)
     stats = torch.zeros(LOCAL_EXPERTS, device="cuda", dtype=torch.int32)
     expanded, returned_ids, route_weights, handle = dispatch(
         buffer, x, indices, weights, stats, args.capacity, world,
@@ -120,8 +132,10 @@ def check_case(buffer, case, rows, rank, world, args):
     assert stats.cpu().tolist() == expected_counts
 
     # The model applies routing weights to expert results before issuing combine.
-    weighted = (scaled.float() * route_weights[:, None]).to(torch.bfloat16)
-    combined, combined_weights = combine(buffer, weighted, bias, handle)
+    for first in range(0, len(scaled), 256):
+        values = scaled[first : first + 256]
+        values.copy_(values.float() * route_weights[first : first + 256, None])
+    combined, combined_weights = combine(buffer, scaled, bias, handle)
     assert combined_weights is None
     cpu_x, cpu_indices, cpu_weights, cpu_bias = inputs[rank]
     expected = cpu_bias.float()
@@ -138,7 +152,7 @@ def percentile(values, p):
     return round(values[math.ceil(len(values) * p) - 1], 3)
 
 
-def benchmark(buffer, case, rows, rank, world, args):
+def benchmark(buffer, case, rows, rank, world, args, *, variant, comparison):
     x, indices, weights, bias = (tensor.cuda() for tensor in make_inputs(case, rows, world, args.hidden)[rank])
 
     stats = torch.zeros(LOCAL_EXPERTS, device="cuda", dtype=torch.int32)
@@ -147,16 +161,17 @@ def benchmark(buffer, case, rows, rank, world, args):
         if events is not None:
             events[0].record()
         start = perf_counter_ns()
-        expanded, _, route_weights, handle = dispatch(
+        expanded, _, _, handle = dispatch(
             buffer, x, indices, weights, stats, args.capacity, world, prefill=rows != 1
         )
         dispatch_host = (perf_counter_ns() - start) / 1000
         if events is not None:
             events[1].record()
-        weighted = (expanded.float() * route_weights[:, None]).to(torch.bfloat16)
         if events is not None:
             events[2].record()
-        combine(buffer, weighted, bias, handle)
+        # Combine consumes BF16 rows in the expanded layout. Measure communication
+        # with those rows directly and leave expert arithmetic to the correctness test.
+        combine(buffer, expanded, bias, handle)
         if events is not None:
             events[3].record()
         return dispatch_host
@@ -181,52 +196,121 @@ def benchmark(buffer, case, rows, rank, world, args):
     worst = torch.tensor(local, device="cuda")
     dist.all_reduce(worst, op=dist.ReduceOp.MAX)
     if rank == 0:
-        metrics = {"case": case, "rows": rows, "ranks": world, "iterations": args.iters}
+        metrics = {
+            "variant": variant, "comparison": comparison, "case": case, "rows": rows,
+            "ranks": world, "iterations": args.iters,
+        }
         names = ("dispatch_host_us", "dispatch_stream_us", "combine_stream_us", "pair_stream_us")
         for key, values in zip(names, worst.cpu().T.tolist(), strict=True):
             metrics[key] = {"p50": percentile(values, 0.5), "p95": percentile(values, 0.95)}
         print("EP_BENCH " + json.dumps(metrics), flush=True)
 
 
+def token_counts(value):
+    try:
+        counts = sorted({int(part) for part in value.split(",")})
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Expected comma-separated positive token counts") from error
+    if not counts or counts[0] < 1:
+        raise argparse.ArgumentTypeError("Token counts must be positive")
+    return counts
+
+
+def library_variant(value):
+    name, separator, location = value.partition("=")
+    path = Path(location).resolve()
+    if not name or not separator or not path.is_file():
+        raise argparse.ArgumentTypeError("Expected NAME=/path/to/an/existing/library.so")
+    return name, path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--capacity", type=int, default=256)
+    parser.add_argument("--capacity", type=int, default=1024)
     parser.add_argument("--hidden", type=int, default=5120)
+    parser.add_argument("--tokens", type=token_counts, help="Comma-separated token counts up to capacity")
     parser.add_argument("--iters", type=int, default=0, help="Timed iterations per benchmark case")
-    parser.add_argument("--warmup", type=int, default=12)
+    parser.add_argument("--warmup", type=int, default=8)
+    parser.add_argument("--rounds", type=int, default=1, help="Repeat paired timing in reversed order")
+    parser.add_argument("--variant", type=library_variant, action="append", default=[],
+                        help="NAME=/path/library.so. The first library is the reference for each remaining one")
     parser.add_argument("--deepinfer-adapter", action="store_true", help="Import the adapter used by DeepInfer")
     args = parser.parse_args()
-    if args.capacity < 1 or args.hidden < 2 or args.hidden % 2 or args.iters < 0 or args.warmup < 0:
-        parser.error("Use positive capacity, positive even hidden size, and nonnegative iterations")
+    if args.capacity < 1 or args.hidden < 2 or args.hidden % 2 or min(args.iters, args.warmup) < 0 or args.rounds < 1:
+        parser.error("Use positive capacity, even hidden size, nonnegative iterations, and positive rounds")
+    if args.tokens and args.tokens[-1] > args.capacity:
+        parser.error("Token counts must not exceed capacity")
+    if len({name for name, _ in args.variant}) != len(args.variant):
+        parser.error("Library variant names must be unique")
+
+    from deepep_dtk import native_ep
 
     if args.deepinfer_adapter:
         from deepinfer.model_executor.parallel_utils.dtk_native_ep import EPBuffer
     else:
-        from deepep_dtk.native_ep import EPBuffer
+        EPBuffer = native_ep.EPBuffer
 
     torch.set_num_threads(1)
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    dist.init_process_group("nccl", timeout=timedelta(seconds=120))
+    dist.init_process_group("nccl", timeout=timedelta(seconds=240))
     rank, world = dist.get_rank(), dist.get_world_size()
+
+    tokens = args.tokens or sorted({
+        n for n in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, args.capacity) if n <= args.capacity
+    })
     short = min(17, args.capacity)
-    buffer = EPBuffer(dist.group.WORLD, args.capacity, args.hidden, TOPK)
-    cases = [
-        ("balanced", 1), ("skew", short), ("shifted", short), ("empty", 1),
-        ("invalid", short), ("uneven", short), ("local", short),
-        ("balanced", args.capacity), ("skew", args.capacity), ("shifted", 1),
+    largest = tokens[-1]
+    checks = [
+        ("empty", 0), ("invalid", short), ("uneven", short), ("local", short),
+        ("offset_view", short), ("skew", largest), ("shifted", 1),
+        ("random", largest), ("sparse", short),
     ]
-    for case, rows in cases:
-        check_case(buffer, case, rows, rank, world, args)
+    checks.extend(("balanced", n) for n in tokens)
+    checks.extend(("one_expert", n) for n in (127, 128, 129) if n <= args.capacity)
+
+    skew_sizes = sorted({tokens[0], min(32, largest), min(128, largest), largest})
+    timings = [("balanced", n) for n in tokens]
+    timings.extend(("skew", n) for n in skew_sizes)
+    timings.extend([("sparse", min(8, largest)), ("random", largest)])
+
+    def create(path):
+        if path is None:
+            return EPBuffer(dist.group.WORLD, args.capacity, args.hidden, TOPK)
+        library = native_ep._open_library(path)
+        with patch.object(native_ep, "_library", return_value=library):
+            return EPBuffer(dist.group.WORLD, args.capacity, args.hidden, TOPK)
+
+    def validate(name, buffer):
+        for case, rows in checks:
+            check_case(buffer, case, rows, rank, world, args)
+            if rank == 0:
+                print(f"EP_CHECK_PASS variant={name} ranks={world} case={case} rows={rows}", flush=True)
         dist.barrier()
+
+    reference, *candidates = args.variant or [("native", None)]
+    ref_name, ref_path = reference
+    ref_buffer = create(ref_path)
+    validate(ref_name, ref_buffer)
+    if not candidates and args.iters:
+        for case, rows in timings:
+            benchmark(ref_buffer, case, rows, rank, world, args, variant=ref_name, comparison=ref_name)
+    for name, path in candidates:
         if rank == 0:
-            print(f"EP_CHECK_PASS ranks={world} case={case} rows={rows}", flush=True)
-    if args.iters:
-        for case, rows in [
-            ("balanced", 1), ("skew", 1), ("balanced", short),
-            ("balanced", args.capacity), ("skew", args.capacity),
-        ]:
-            benchmark(buffer, case, rows, rank, world, args)
-    buffer.destroy()
+            print(f"EP_VARIANT_START {name}", flush=True)
+        candidate = create(path)
+        validate(name, candidate)
+        for repetition in range(args.rounds):
+            for case_index, (case, rows) in enumerate(timings if args.iters else []):
+                pair = [(ref_name, ref_buffer), (name, candidate)]
+                if (case_index + repetition) % 2:
+                    pair.reverse()
+                for variant, buffer in pair:
+                    benchmark(buffer, case, rows, rank, world, args, variant=variant,
+                              comparison=f"{name}-{repetition + 1}")
+        candidate.destroy()
+        if rank == 0:
+            print(f"EP_VARIANT_PASS {name}", flush=True)
+    ref_buffer.destroy()
     dist.destroy_process_group()
 
 

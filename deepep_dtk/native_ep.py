@@ -14,7 +14,11 @@ P, I, U = C.c_void_p, C.c_int, C.c_uint
 
 @lru_cache(maxsize=1)
 def _library():
-    lib = C.CDLL(str(Path(__file__).with_name("libdeepep_dtk_native.so")))
+    return _open_library(Path(__file__).with_name("libdeepep_dtk_native.so"))
+
+
+def _open_library(path):
+    lib = C.CDLL(str(path))
     signatures = {
         "ep_ipc_size": [],
         "ep_create": [P, P, I, I, I, I, I],
